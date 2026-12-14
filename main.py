@@ -143,30 +143,51 @@ NOISETOGGLE_VENCORD_PATCH_SOURCE = r'''
         state.pid = Number.isInteger(target) && target > 1 ? target : null;
         state.expires = state.pid ? Date.now() + STALE_MS : 0;
 
+        // Hook the media engine's setGoLiveSource: every go-live (and every
+        // quality update of a running one) passes the screen-share audio
+        // target through it as desktopDescription.soundshareId.
         const webpack = globalThis.Vencord?.Webpack;
         if (!state.installed && webpack?.find) {
-            const connectionClass = webpack.find(candidate =>
-                typeof candidate === "function" &&
-                typeof candidate.prototype?.setSoundshareSource === "function");
-            let owner = connectionClass?.prototype;
-            while (owner && !Object.prototype.hasOwnProperty.call(owner, "setSoundshareSource")) {
+            const mediaEngineStore = webpack.find(candidate =>
+                typeof candidate?.getMediaEngine === "function" &&
+                typeof candidate?.getGoLiveSource === "function");
+            let owner = null;
+            try {
+                owner = mediaEngineStore?.getMediaEngine?.() ?? null;
+            } catch {}
+            while (owner && !Object.prototype.hasOwnProperty.call(owner, "setGoLiveSource")) {
                 owner = Object.getPrototypeOf(owner);
             }
-            if (owner && !owner.setSoundshareSource.__noiseToggle) {
-                const original = owner.setSoundshareSource;
-                const patched = function (soundshareId, useLoopback) {
-                    const current = globalThis.__NoiseToggleStreamAudio;
-                    if (soundshareId === 1 && current?.pid && Date.now() < current.expires) {
-                        current.redirected = true;
-                        return original.call(this, current.pid, true);
-                    }
-                    if (current) current.redirected = false;
-                    return original.call(this, soundshareId, useLoopback);
-                };
-                patched.__noiseToggle = true;
-                owner.setSoundshareSource = patched;
+            if (owner && typeof owner.setGoLiveSource === "function") {
+                if (!owner.setGoLiveSource.__noiseToggle) {
+                    const original = owner.setGoLiveSource;
+                    const patched = function (settings, ...rest) {
+                        const current = globalThis.__NoiseToggleStreamAudio;
+                        const description = settings?.desktopDescription;
+                        if (current && description) {
+                            const redirect = description.soundshareId === 1 &&
+                                current.pid != null && Date.now() < current.expires;
+                            current.redirected = redirect;
+                            if (redirect) {
+                                settings = {
+                                    ...settings,
+                                    desktopDescription: {
+                                        ...description,
+                                        soundshareId: current.pid,
+                                        useLoopback: true
+                                    }
+                                };
+                            }
+                        } else if (current && settings == null) {
+                            current.redirected = false;
+                        }
+                        return original.call(this, settings, ...rest);
+                    };
+                    patched.__noiseToggle = true;
+                    owner.setGoLiveSource = patched;
+                }
+                state.installed = true;
             }
-            state.installed = !!owner;
         }
         if (!state.streamStore && webpack?.find) {
             state.streamStore = webpack.find(candidate =>
