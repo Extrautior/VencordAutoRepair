@@ -1,9 +1,9 @@
-; Per-user installer for VencordAutoRepair 0.4.1.
+; Per-user installer for VencordAutoRepair 0.4.2.
 ; The build script supplies ProjectDir, AppDir, OutputDir, OutputBaseFilename,
 ; and AppVersion so this file remains usable from local builds and CI.
 
 #ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.4.2"
 #endif
 #ifndef ProjectDir
   #define ProjectDir ".."

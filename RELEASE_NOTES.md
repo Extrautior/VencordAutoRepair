@@ -1,3 +1,9 @@
+# VencordAutoRepair 0.4.2
+
+- Repairs the NoiseToggle Discord bridge v4, which adds Wave Link screen-share audio routing (Discord screen shares no longer play app audio twice when Wave Link is running).
+
+Download the Windows x64 installer or portable ZIP from [v0.4.2](https://github.com/Extrautior/VencordAutoRepair/releases/tag/v0.4.2).
+
 # VencordAutoRepair 0.4.1
 
 - Repairs the NoiseToggle v3 Discord bridge after Vencord reinstalls or updates.

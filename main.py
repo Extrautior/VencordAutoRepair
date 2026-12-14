@@ -21,7 +21,7 @@ from app_runtime import data_dir
 logging.basicConfig(level=logging.INFO, format="(%(asctime)s) %(message)s")
 logger = logging.getLogger("vencord-auto-repair")
 
-SCRIPT_VERSION = "0.4.1"
+SCRIPT_VERSION = "0.4.2"
 WINDOWS_INSTALLER_URL = "https://github.com/Vencord/Installer/releases/latest/download/VencordInstallerCli.exe"
 LINUX_INSTALLER_URL = "https://github.com/Vencord/Installer/releases/latest/download/VencordInstallerCli-linux"
 SETTINGS_FILENAME = "settings.json"
@@ -29,14 +29,14 @@ STATE_FILENAME = "state.json"
 INSTALLER_FILENAME = "VencordInstallerCli.exe" if os.name == "nt" else "VencordInstallerCli-linux"
 NOISETOGGLE_BRIDGE_BEGIN = "/* NoiseToggleBridge BEGIN */"
 NOISETOGGLE_BRIDGE_END = "/* NoiseToggleBridge END */"
-NOISETOGGLE_BRIDGE_VERSION = "/* NoiseToggleBridge VERSION 3 */"
+NOISETOGGLE_BRIDGE_VERSION = "/* NoiseToggleBridge VERSION 4 */"
 
 NOISETOGGLE_VENCORD_PATCH_SOURCE = r'''
 /* NoiseToggleBridge BEGIN */
-/* NoiseToggleBridge VERSION 3 */
+/* NoiseToggleBridge VERSION 4 */
 (() => {
-    if (global.__NoiseToggleBridgeVersion === 3) return;
-    global.__NoiseToggleBridgeVersion = 3;
+    if (global.__NoiseToggleBridgeVersion === 4) return;
+    global.__NoiseToggleBridgeVersion = 4;
 
     const crypto = require("crypto");
     const electron = require("electron");
@@ -128,6 +128,65 @@ NOISETOGGLE_VENCORD_PATCH_SOURCE = r'''
         if (!window) throw new Error("Discord window was not found");
         return await window.webContents.executeJavaScript(rendererSource(mode), true);
     };
+
+    // Screen-share audio redirect (Wave Link). Runs in Discord's renderer.
+    // Discord captures a whole-screen share with "every process except
+    // Discord" (soundshare id 1). While NoiseToggle keeps a fresh target pid
+    // registered, that capture is pointed at NoiseToggle's stream audio router
+    // instead, which carries every application's own audio exactly once.
+    // Window shares and an expired or missing target keep Discord's behavior.
+    const streamAudioRenderer = async target => {
+        const STALE_MS = 5000;
+        const state = globalThis.__NoiseToggleStreamAudio ??= {
+            pid: null, expires: 0, redirected: false, installed: false, streamStore: null
+        };
+        state.pid = Number.isInteger(target) && target > 1 ? target : null;
+        state.expires = state.pid ? Date.now() + STALE_MS : 0;
+
+        const webpack = globalThis.Vencord?.Webpack;
+        if (!state.installed && webpack?.find) {
+            const connectionClass = webpack.find(candidate =>
+                typeof candidate === "function" &&
+                typeof candidate.prototype?.setSoundshareSource === "function");
+            let owner = connectionClass?.prototype;
+            while (owner && !Object.prototype.hasOwnProperty.call(owner, "setSoundshareSource")) {
+                owner = Object.getPrototypeOf(owner);
+            }
+            if (owner && !owner.setSoundshareSource.__noiseToggle) {
+                const original = owner.setSoundshareSource;
+                const patched = function (soundshareId, useLoopback) {
+                    const current = globalThis.__NoiseToggleStreamAudio;
+                    if (soundshareId === 1 && current?.pid && Date.now() < current.expires) {
+                        current.redirected = true;
+                        return original.call(this, current.pid, true);
+                    }
+                    if (current) current.redirected = false;
+                    return original.call(this, soundshareId, useLoopback);
+                };
+                patched.__noiseToggle = true;
+                owner.setSoundshareSource = patched;
+            }
+            state.installed = !!owner;
+        }
+        if (!state.streamStore && webpack?.find) {
+            state.streamStore = webpack.find(candidate =>
+                typeof candidate?.getCurrentUserActiveStream === "function") ?? null;
+        }
+
+        let streaming = false;
+        try {
+            streaming = state.streamStore?.getCurrentUserActiveStream?.() != null;
+        } catch {}
+        if (!streaming) state.redirected = false;
+        return { ok: true, installed: state.installed, active: state.redirected && streaming };
+    };
+
+    const streamAudioInDiscord = async pid => {
+        const window = getDiscordWindow();
+        if (!window) throw new Error("Discord window was not found");
+        return await window.webContents.executeJavaScript(
+            `(${streamAudioRenderer.toString()})(${JSON.stringify(pid)})`, true);
+    };
     const send = (res, status, payload) => {
         const body = JSON.stringify(payload);
         res.writeHead(status, {
@@ -160,7 +219,7 @@ NOISETOGGLE_VENCORD_PATCH_SOURCE = r'''
                 return send(res, 401, { error: "Unauthorized" });
             }
             if (req.method === "GET" && req.url === "/health") {
-                return send(res, 200, { ok: true, bridgeVersion: 3 });
+                return send(res, 200, { ok: true, bridgeVersion: 4 });
             }
             if (req.method === "GET" && req.url === "/state") {
                 evalInDiscord(null)
@@ -192,12 +251,34 @@ NOISETOGGLE_VENCORD_PATCH_SOURCE = r'''
                 });
                 return;
             }
+            if (req.method === "POST" && req.url === "/stream-audio") {
+                let body = "";
+                req.on("data", chunk => {
+                    body += chunk;
+                    if (body.length > 64 * 1024) req.destroy();
+                });
+                req.on("end", () => {
+                    try {
+                        const request = JSON.parse(body || "{}");
+                        const pid = request.pid ?? null;
+                        if (pid !== null && !(Number.isInteger(pid) && pid > 1)) {
+                            return send(res, 400, { error: "Invalid stream audio pid" });
+                        }
+                        streamAudioInDiscord(pid)
+                            .then(state => send(res, 200, state))
+                            .catch(error => send(res, 500, { error: String(error?.message || error) }));
+                    } catch (error) {
+                        send(res, 400, { error: String(error?.message || error) });
+                    }
+                });
+                return;
+            }
             send(res, 404, { error: "Not found" });
         });
 
         server.on("error", error => console.error("[NoiseToggleBridge] Server error:", error));
         server.listen(port, "127.0.0.1", () =>
-            console.log(`[NoiseToggleBridge] v3 listening on 127.0.0.1:${port}`));
+            console.log(`[NoiseToggleBridge] v4 listening on 127.0.0.1:${port}`));
     };
 
     try {
